@@ -5,7 +5,6 @@
 Outputs, committed by .github/workflows/profile-graphs.yml:
     assets/activity-{light,dark}.svg    contribution heatmap + weekly trend + streaks
     assets/languages-{light,dark}.svg   languages across recently active repositories
-    assets/overview-{light,dark}.svg    commits / reviews / pull requests / issues cross
 
 With the default Actions token only public repositories feed the language
 chart. Set a PROFILE_TOKEN secret (read-only, all repositories) to include
@@ -89,9 +88,8 @@ def graphql(query: str, variables: dict | None = None) -> dict:
 
 def fetch_calendar() -> dict:
     q = """query($login:String!){ user(login:$login){ contributionsCollection{
-        totalCommitContributions totalIssueContributions totalPullRequestContributions totalPullRequestReviewContributions
+        totalCommitContributions totalPullRequestContributions totalPullRequestReviewContributions
         restrictedContributionsCount
-        commitContributionsByRepository(maxRepositories:100){ repository{ owner{ login } } contributions{ totalCount } }
         contributionCalendar{ totalContributions weeks{ contributionDays{ date contributionCount weekday } } }
     } } }"""
     return graphql(q, {"login": USER})["user"]["contributionsCollection"]
@@ -134,55 +132,6 @@ def fetch_languages() -> tuple[list[tuple[str, float, str]], int]:
     if rest >= 0.5:
         top.append(("Other", rest, "#8b949e"))
     return top, repos
-
-
-def fetch_overview(cal: dict) -> tuple[dict, bool]:
-    """Commits, PRs, reviews and issues for the last year, private repositories included
-    when the token can read them. The contributions API only itemises public activity."""
-    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=365)
-    user_id = graphql("query($login:String!){ user(login:$login){ id } }", {"login": USER})["user"]["id"]
-    q = """query($login:String!, $cursor:String, $id:ID!, $since:GitTimestamp!){ user(login:$login){
-        repositories(first:50, after:$cursor, ownerAffiliations:OWNER){
-          pageInfo{ hasNextPage endCursor }
-          nodes{ isPrivate defaultBranchRef{ target{ ... on Commit{ history(author:{id:$id}, since:$since){ totalCount } } } } }
-    } } }"""
-    # Own repositories: count default-branch commits directly. Others' repositories: public contributions.
-    commits = sum(
-        r["contributions"]["totalCount"]
-        for r in cal["commitContributionsByRepository"]
-        if r["repository"]["owner"]["login"].lower() != USER.lower()
-    )
-    saw_private, cursor = False, None
-    while True:
-        page = graphql(q, {"login": USER, "cursor": cursor, "id": user_id, "since": since.isoformat()})["user"]["repositories"]
-        for repo in page["nodes"]:
-            saw_private |= repo["isPrivate"]
-            if repo["defaultBranchRef"]:
-                commits += repo["defaultBranchRef"]["target"]["history"]["totalCount"]
-        if not page["pageInfo"]["hasNextPage"]:
-            break
-        cursor = page["pageInfo"]["endCursor"]
-
-    day = f"created:>={since.date()}"
-    found = graphql(
-        """query($pr:String!, $rev:String!, $iss:String!){
-            pr: search(query:$pr, type:ISSUE){ issueCount }
-            rev: search(query:$rev, type:ISSUE){ issueCount }
-            iss: search(query:$iss, type:ISSUE){ issueCount } }""",
-        {
-            "pr": f"is:pr author:{USER} {day}",
-            "rev": f"is:pr reviewed-by:{USER} -author:{USER} {day}",
-            "iss": f"is:issue author:{USER} {day}",
-        },
-    )
-    # Search never sees less than the public totals, but max() guards against its edge cases.
-    counts = {
-        "Code review": max(found["rev"]["issueCount"], cal["totalPullRequestReviewContributions"]),
-        "Issues": max(found["iss"]["issueCount"], cal["totalIssueContributions"]),
-        "Pull requests": max(found["pr"]["issueCount"], cal["totalPullRequestContributions"]),
-        "Commits": max(commits, cal["totalCommitContributions"]),
-    }
-    return counts, saw_private
 
 
 def streaks(days: list[dict]) -> tuple[int, int]:
@@ -379,81 +328,13 @@ def languages_svg(t: dict, langs: list[tuple[str, float, str]], repos: int) -> s
     return card(t, fy + 24, "\n".join(parts), f"{USER}: languages")
 
 
-def overview_svg(t: dict, counts: dict, private: bool) -> str:
-    # Same axes as GitHub's activity overview: reviews up, issues right, PRs down, commits left.
-    axes = [
-        ("Code review", counts["Code review"], 0, -1),
-        ("Issues", counts["Issues"], 1, 0),
-        ("Pull requests", counts["Pull requests"], 0, 1),
-        ("Commits", counts["Commits"], -1, 0),
-    ]
-    whole = sum(n for _, n, _, _ in axes) or 1
-    pcts = [n * 100 / whole for _, n, _, _ in axes]
-    top_pct = max(pcts) or 1
-    cx, cy, r = 250, 204, 96
-    parts = [
-        f'<text x="32" y="42" font-size="17" font-weight="600" fill="{t["ink"]}">Activity overview</text>',
-        f'<text x="{WIDTH - 32}" y="42" font-size="11" text-anchor="end" fill="{t["muted"]}">'
-        "Share of contributions in the last year</text>",
-    ]
-    # Each arm is scaled to the largest share so the shape fills the frame; labels carry exact numbers.
-    pts = []
-    for (label, n, dx, dy), pct in zip(axes, pcts):
-        parts.append(f'<line x1="{cx}" y1="{cy}" x2="{cx + dx * r}" y2="{cy + dy * r}" stroke="{t["grid"]}" stroke-width="2"/>')
-        length = max(r * pct / top_pct, 10) if n else 0
-        pts.append((cx + dx * length, cy + dy * length))
-        lx, ly = cx + dx * (r + 14), cy + dy * (r + 14)
-        anchor = "end" if dx < 0 else "start" if dx > 0 else "middle"
-        if dy < 0:
-            ly -= 12  # two-line label above the top arm
-        elif dy > 0:
-            ly += 12
-        else:
-            ly -= 6
-        parts.append(
-            f'<text class="fade" style="animation-delay:.8s" x="{lx}" y="{ly}" text-anchor="{anchor}" font-size="15" font-weight="600" fill="{t["ink"]}">{pct:.0f}%'
-            f'<tspan x="{lx}" dy="16" font-size="11" font-weight="400" fill="{t["muted"]}">{escape(label)}</tspan></text>'
-        )
-    shape = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
-    parts.append(f'<polygon class="fade" style="animation-delay:.3s" points="{shape}" fill="{t["accent"]}" fill-opacity=".18" stroke="{t["accent"]}" stroke-width="2" stroke-linejoin="round"/>')
-    for (x, y), (_, n, _, _) in zip(pts, axes):
-        if not n:
-            continue
-        parts.append(
-            f'<line class="fade" style="animation-delay:.3s" x1="{cx}" y1="{cy}" x2="{x:.1f}" y2="{y:.1f}" stroke="{t["accent"]}" stroke-width="3" stroke-linecap="round"/>'
-            f'<circle class="fade" style="animation-delay:.5s" cx="{x:.1f}" cy="{y:.1f}" r="5" fill="{t["bg"]}" stroke="{t["accent"]}" stroke-width="2"/>'
-        )
-
-    # Counts beside the cross, largest first.
-    bx, bw = 520, WIDTH - 32 - 520
-    for i, ((label, n, _, _), pct) in enumerate(sorted(zip(axes, pcts), key=lambda a: -a[0][1])):
-        y = 104 + i * 46
-        parts.append(
-            f'<text x="{bx}" y="{y}" font-size="13" fill="{t["ink"]}">{escape(label)}</text>'
-            f'<text x="{bx + bw}" y="{y}" font-size="13" font-weight="600" text-anchor="end" fill="{t["ink"]}">{n:,}</text>'
-            f'<rect x="{bx}" y="{y + 10}" width="{bw}" height="6" rx="3" fill="{t["grid"]}"/>'
-            f'<rect class="grow" style="animation-delay:{0.2 + i * 0.1:.1f}s" x="{bx}" y="{y + 10}" width="{max(bw * pct / 100, 6) if n else 0:.1f}" height="6" rx="3" fill="{t["accent"]}"/>'
-        )
-    note = "Includes private repositories · " if private else "Public repositories only · "
-    fy = cy + r + 70
-    parts.append(f'<text x="32" y="{fy}" font-size="10" fill="{t["muted"]}">{note}Updated {dt.date.today():%d %b %Y}</text>')
-    return card(t, fy + 24, "\n".join(parts), f"{USER}: activity overview")
-
-
 def main() -> None:
     OUT.mkdir(exist_ok=True)
     cal = fetch_calendar()
     langs, repos = fetch_languages()
-    counts, private = fetch_overview(cal)
     for name, theme in THEMES.items():
         (OUT / f"activity-{name}.svg").write_text(activity_svg(theme, cal), encoding="utf-8")
-        (OUT / f"overview-{name}.svg").write_text(overview_svg(theme, counts, private), encoding="utf-8")
         (OUT / f"languages-{name}.svg").write_text(languages_svg(theme, langs, repos), encoding="utf-8")
-    try:  # which account the token acts as, to debug a missing or under-scoped PROFILE_TOKEN
-        viewer = graphql("query{ viewer{ login } }")["viewer"]["login"]
-    except (SystemExit, OSError):
-        viewer = "unknown"
-    print(f"token={viewer} overview={counts} private={private}")
     print(f"total={cal['contributionCalendar']['totalContributions']} repos={repos} langs={[(n, round(p, 1)) for n, p, _ in langs]}")
 
 
