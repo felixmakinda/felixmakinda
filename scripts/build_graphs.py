@@ -5,6 +5,7 @@
 Outputs, committed by .github/workflows/profile-graphs.yml:
     assets/activity-{light,dark}.svg    contribution heatmap + weekly trend + streaks
     assets/languages-{light,dark}.svg   languages across recently active repositories
+    assets/overview-{light,dark}.svg    commits / reviews / pull requests / issues cross
 
 With the default Actions token only public repositories feed the language
 chart. Set a PROFILE_TOKEN secret (read-only, all repositories) to include
@@ -88,7 +89,7 @@ def graphql(query: str, variables: dict | None = None) -> dict:
 
 def fetch_calendar() -> dict:
     q = """query($login:String!){ user(login:$login){ contributionsCollection{
-        totalCommitContributions totalPullRequestContributions totalPullRequestReviewContributions
+        totalCommitContributions totalIssueContributions totalPullRequestContributions totalPullRequestReviewContributions
         restrictedContributionsCount
         contributionCalendar{ totalContributions weeks{ contributionDays{ date contributionCount weekday } } }
     } } }"""
@@ -328,12 +329,75 @@ def languages_svg(t: dict, langs: list[tuple[str, float, str]], repos: int) -> s
     return card(t, fy + 24, "\n".join(parts), f"{USER}: languages")
 
 
+def overview_svg(t: dict, cal: dict) -> str:
+    # Same axes as GitHub's activity overview: reviews up, issues right, PRs down, commits left.
+    axes = [
+        ("Code review", cal["totalPullRequestReviewContributions"], 0, -1),
+        ("Issues", cal["totalIssueContributions"], 1, 0),
+        ("Pull requests", cal["totalPullRequestContributions"], 0, 1),
+        ("Commits", cal["totalCommitContributions"], -1, 0),
+    ]
+    whole = sum(n for _, n, _, _ in axes) or 1
+    pcts = [n * 100 / whole for _, n, _, _ in axes]
+    top_pct = max(pcts) or 1
+    cx, cy, r = 250, 204, 96
+    parts = [
+        f'<text x="32" y="42" font-size="17" font-weight="600" fill="{t["ink"]}">Activity overview</text>',
+        f'<text x="{WIDTH - 32}" y="42" font-size="11" text-anchor="end" fill="{t["muted"]}">'
+        "Share of contributions in the last year</text>",
+    ]
+    # Each arm is scaled to the largest share so the shape fills the frame; labels carry exact numbers.
+    pts = []
+    for (label, n, dx, dy), pct in zip(axes, pcts):
+        parts.append(f'<line x1="{cx}" y1="{cy}" x2="{cx + dx * r}" y2="{cy + dy * r}" stroke="{t["grid"]}" stroke-width="2"/>')
+        length = max(r * pct / top_pct, 10) if n else 0
+        pts.append((cx + dx * length, cy + dy * length))
+        lx, ly = cx + dx * (r + 14), cy + dy * (r + 14)
+        anchor = "end" if dx < 0 else "start" if dx > 0 else "middle"
+        if dy < 0:
+            ly -= 12  # two-line label above the top arm
+        elif dy > 0:
+            ly += 12
+        else:
+            ly -= 6
+        parts.append(
+            f'<text class="fade" style="animation-delay:.8s" x="{lx}" y="{ly}" text-anchor="{anchor}" font-size="15" font-weight="600" fill="{t["ink"]}">{pct:.0f}%'
+            f'<tspan x="{lx}" dy="16" font-size="11" font-weight="400" fill="{t["muted"]}">{escape(label)}</tspan></text>'
+        )
+    shape = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+    parts.append(f'<polygon class="fade" style="animation-delay:.3s" points="{shape}" fill="{t["accent"]}" fill-opacity=".18" stroke="{t["accent"]}" stroke-width="2" stroke-linejoin="round"/>')
+    for (x, y), (_, n, _, _) in zip(pts, axes):
+        if not n:
+            continue
+        parts.append(
+            f'<line class="fade" style="animation-delay:.3s" x1="{cx}" y1="{cy}" x2="{x:.1f}" y2="{y:.1f}" stroke="{t["accent"]}" stroke-width="3" stroke-linecap="round"/>'
+            f'<circle class="fade" style="animation-delay:.5s" cx="{x:.1f}" cy="{y:.1f}" r="5" fill="{t["bg"]}" stroke="{t["accent"]}" stroke-width="2"/>'
+        )
+
+    # Counts beside the cross, largest first.
+    bx, bw = 520, WIDTH - 32 - 520
+    for i, ((label, n, _, _), pct) in enumerate(sorted(zip(axes, pcts), key=lambda a: -a[0][1])):
+        y = 104 + i * 46
+        parts.append(
+            f'<text x="{bx}" y="{y}" font-size="13" fill="{t["ink"]}">{escape(label)}</text>'
+            f'<text x="{bx + bw}" y="{y}" font-size="13" font-weight="600" text-anchor="end" fill="{t["ink"]}">{n:,}</text>'
+            f'<rect x="{bx}" y="{y + 10}" width="{bw}" height="6" rx="3" fill="{t["grid"]}"/>'
+            f'<rect class="grow" style="animation-delay:{0.2 + i * 0.1:.1f}s" x="{bx}" y="{y + 10}" width="{max(bw * pct / 100, 6) if n else 0:.1f}" height="6" rx="3" fill="{t["accent"]}"/>'
+        )
+    private = cal["restrictedContributionsCount"]
+    note = f"Breakdown of public activity; {private:,} private contributions are not itemised by GitHub. " if private else ""
+    fy = cy + r + 70
+    parts.append(f'<text x="32" y="{fy}" font-size="10" fill="{t["muted"]}">{note}Updated {dt.date.today():%d %b %Y}</text>')
+    return card(t, fy + 24, "\n".join(parts), f"{USER}: activity overview")
+
+
 def main() -> None:
     OUT.mkdir(exist_ok=True)
     cal = fetch_calendar()
     langs, repos = fetch_languages()
     for name, theme in THEMES.items():
         (OUT / f"activity-{name}.svg").write_text(activity_svg(theme, cal), encoding="utf-8")
+        (OUT / f"overview-{name}.svg").write_text(overview_svg(theme, cal), encoding="utf-8")
         (OUT / f"languages-{name}.svg").write_text(languages_svg(theme, langs, repos), encoding="utf-8")
     print(f"total={cal['contributionCalendar']['totalContributions']} repos={repos} langs={[(n, round(p, 1)) for n, p, _ in langs]}")
 
