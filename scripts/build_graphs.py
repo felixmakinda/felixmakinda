@@ -449,7 +449,11 @@ def main() -> None:
         (OUT / f"activity-{name}.svg").write_text(activity_svg(theme, cal), encoding="utf-8")
         (OUT / f"overview-{name}.svg").write_text(overview_svg(theme, counts, private), encoding="utf-8")
         (OUT / f"languages-{name}.svg").write_text(languages_svg(theme, langs, repos), encoding="utf-8")
-    print(f"overview={counts} private={private}")
+    try:  # which account the token acts as, to debug a missing or under-scoped PROFILE_TOKEN
+        viewer = graphql("query{ viewer{ login } }")["viewer"]["login"]
+    except (SystemExit, OSError):
+        viewer = "unknown"
+    print(f"token={viewer} overview={counts} private={private}")
     print(f"total={cal['contributionCalendar']['totalContributions']} repos={repos} langs={[(n, round(p, 1)) for n, p, _ in langs]}")
 
 
