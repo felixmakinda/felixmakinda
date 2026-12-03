@@ -91,6 +91,7 @@ def fetch_calendar() -> dict:
     q = """query($login:String!){ user(login:$login){ contributionsCollection{
         totalCommitContributions totalIssueContributions totalPullRequestContributions totalPullRequestReviewContributions
         restrictedContributionsCount
+        commitContributionsByRepository(maxRepositories:100){ repository{ owner{ login } } contributions{ totalCount } }
         contributionCalendar{ totalContributions weeks{ contributionDays{ date contributionCount weekday } } }
     } } }"""
     return graphql(q, {"login": USER})["user"]["contributionsCollection"]
@@ -133,6 +134,55 @@ def fetch_languages() -> tuple[list[tuple[str, float, str]], int]:
     if rest >= 0.5:
         top.append(("Other", rest, "#8b949e"))
     return top, repos
+
+
+def fetch_overview(cal: dict) -> tuple[dict, bool]:
+    """Commits, PRs, reviews and issues for the last year, private repositories included
+    when the token can read them. The contributions API only itemises public activity."""
+    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=365)
+    user_id = graphql("query($login:String!){ user(login:$login){ id } }", {"login": USER})["user"]["id"]
+    q = """query($login:String!, $cursor:String, $id:ID!, $since:GitTimestamp!){ user(login:$login){
+        repositories(first:50, after:$cursor, ownerAffiliations:OWNER){
+          pageInfo{ hasNextPage endCursor }
+          nodes{ isPrivate defaultBranchRef{ target{ ... on Commit{ history(author:{id:$id}, since:$since){ totalCount } } } } }
+    } } }"""
+    # Own repositories: count default-branch commits directly. Others' repositories: public contributions.
+    commits = sum(
+        r["contributions"]["totalCount"]
+        for r in cal["commitContributionsByRepository"]
+        if r["repository"]["owner"]["login"].lower() != USER.lower()
+    )
+    saw_private, cursor = False, None
+    while True:
+        page = graphql(q, {"login": USER, "cursor": cursor, "id": user_id, "since": since.isoformat()})["user"]["repositories"]
+        for repo in page["nodes"]:
+            saw_private |= repo["isPrivate"]
+            if repo["defaultBranchRef"]:
+                commits += repo["defaultBranchRef"]["target"]["history"]["totalCount"]
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        cursor = page["pageInfo"]["endCursor"]
+
+    day = f"created:>={since.date()}"
+    found = graphql(
+        """query($pr:String!, $rev:String!, $iss:String!){
+            pr: search(query:$pr, type:ISSUE){ issueCount }
+            rev: search(query:$rev, type:ISSUE){ issueCount }
+            iss: search(query:$iss, type:ISSUE){ issueCount } }""",
+        {
+            "pr": f"is:pr author:{USER} {day}",
+            "rev": f"is:pr reviewed-by:{USER} -author:{USER} {day}",
+            "iss": f"is:issue author:{USER} {day}",
+        },
+    )
+    # Search never sees less than the public totals, but max() guards against its edge cases.
+    counts = {
+        "Code review": max(found["rev"]["issueCount"], cal["totalPullRequestReviewContributions"]),
+        "Issues": max(found["iss"]["issueCount"], cal["totalIssueContributions"]),
+        "Pull requests": max(found["pr"]["issueCount"], cal["totalPullRequestContributions"]),
+        "Commits": max(commits, cal["totalCommitContributions"]),
+    }
+    return counts, saw_private
 
 
 def streaks(days: list[dict]) -> tuple[int, int]:
@@ -329,13 +379,13 @@ def languages_svg(t: dict, langs: list[tuple[str, float, str]], repos: int) -> s
     return card(t, fy + 24, "\n".join(parts), f"{USER}: languages")
 
 
-def overview_svg(t: dict, cal: dict) -> str:
+def overview_svg(t: dict, counts: dict, private: bool) -> str:
     # Same axes as GitHub's activity overview: reviews up, issues right, PRs down, commits left.
     axes = [
-        ("Code review", cal["totalPullRequestReviewContributions"], 0, -1),
-        ("Issues", cal["totalIssueContributions"], 1, 0),
-        ("Pull requests", cal["totalPullRequestContributions"], 0, 1),
-        ("Commits", cal["totalCommitContributions"], -1, 0),
+        ("Code review", counts["Code review"], 0, -1),
+        ("Issues", counts["Issues"], 1, 0),
+        ("Pull requests", counts["Pull requests"], 0, 1),
+        ("Commits", counts["Commits"], -1, 0),
     ]
     whole = sum(n for _, n, _, _ in axes) or 1
     pcts = [n * 100 / whole for _, n, _, _ in axes]
@@ -384,8 +434,7 @@ def overview_svg(t: dict, cal: dict) -> str:
             f'<rect x="{bx}" y="{y + 10}" width="{bw}" height="6" rx="3" fill="{t["grid"]}"/>'
             f'<rect class="grow" style="animation-delay:{0.2 + i * 0.1:.1f}s" x="{bx}" y="{y + 10}" width="{max(bw * pct / 100, 6) if n else 0:.1f}" height="6" rx="3" fill="{t["accent"]}"/>'
         )
-    private = cal["restrictedContributionsCount"]
-    note = f"Breakdown of public activity; {private:,} private contributions are not itemised by GitHub. " if private else ""
+    note = "Includes private repositories · " if private else "Public repositories only · "
     fy = cy + r + 70
     parts.append(f'<text x="32" y="{fy}" font-size="10" fill="{t["muted"]}">{note}Updated {dt.date.today():%d %b %Y}</text>')
     return card(t, fy + 24, "\n".join(parts), f"{USER}: activity overview")
@@ -395,10 +444,12 @@ def main() -> None:
     OUT.mkdir(exist_ok=True)
     cal = fetch_calendar()
     langs, repos = fetch_languages()
+    counts, private = fetch_overview(cal)
     for name, theme in THEMES.items():
         (OUT / f"activity-{name}.svg").write_text(activity_svg(theme, cal), encoding="utf-8")
-        (OUT / f"overview-{name}.svg").write_text(overview_svg(theme, cal), encoding="utf-8")
+        (OUT / f"overview-{name}.svg").write_text(overview_svg(theme, counts, private), encoding="utf-8")
         (OUT / f"languages-{name}.svg").write_text(languages_svg(theme, langs, repos), encoding="utf-8")
+    print(f"overview={counts} private={private}")
     print(f"total={cal['contributionCalendar']['totalContributions']} repos={repos} langs={[(n, round(p, 1)) for n, p, _ in langs]}")
 
 
